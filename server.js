@@ -7,7 +7,11 @@ const fs = require('fs')
 const app = express()
 app.use(express.json())
 
-const API_KEY = process.env.API_KEY || 'MinhaChave2026'
+const API_KEY = process.env.API_KEY
+if (!API_KEY) {
+  console.error('Variavel API_KEY nao configurada.')
+  process.exit(1)
+}
 let sock = null
 let qrBase64 = null
 let connectionStatus = 'disconnected'
