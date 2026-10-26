@@ -2,6 +2,7 @@ const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLat
 const express = require('express')
 const qrcode = require('qrcode')
 const pino = require('pino')
+const fs = require('fs')
 
 const app = express()
 app.use(express.json())
@@ -77,7 +78,14 @@ async function startWhatsApp() {
       const code = lastDisconnect?.error?.output?.statusCode
       const shouldReconnect = code !== DisconnectReason.loggedOut
       console.log('Conexao encerrada, codigo:', code, 'reconectando:', shouldReconnect)
-      if (shouldReconnect) setTimeout(startWhatsApp, 5000)
+      if (shouldReconnect) {
+        setTimeout(startWhatsApp, 5000)
+      } else {
+        // Sessao deslogada pelo WhatsApp: apaga credenciais antigas e gera QR novo (sem precisar de Redeploy)
+        fs.rmSync('./sessions', { recursive: true, force: true })
+        console.log('Sessao removida, gerando novo QR code...')
+        setTimeout(startWhatsApp, 3000)
+      }
     }
     if (connection === 'open') {
       connectionStatus = 'connected'
@@ -88,7 +96,7 @@ async function startWhatsApp() {
 }
 
 app.get('/', (req, res) => {
-  res.json({ status: 'ok', connection: connectionStatus, version: '1.1.0' })
+  res.json({ status: 'ok', connection: connectionStatus, version: '1.2.0' })
 })
 
 app.get('/qr', (req, res) => {
