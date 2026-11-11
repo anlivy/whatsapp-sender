@@ -3,6 +3,7 @@ const express = require('express')
 const qrcode = require('qrcode')
 const pino = require('pino')
 const fs = require('fs')
+const NodeCache = require('node-cache')
 
 const app = express()
 app.use(express.json())
@@ -15,6 +16,22 @@ if (!API_KEY) {
 let sock = null
 let qrBase64 = null
 let connectionStatus = 'disconnected'
+
+// Quando o aparelho do destinatario nao consegue descriptografar uma mensagem
+// (aparece "Aguardando mensagem" pra ele), ele pede reenvio. O Baileys so
+// reenvia se getMessage devolver o conteudo original — sem isso a mensagem
+// fica presa no relogio. Guarda as ultimas mensagens enviadas pra isso.
+const SENT_CACHE_MAX = 1000
+const sentMessages = new Map()
+const msgRetryCounterCache = new NodeCache()
+
+function rememberSent(msg) {
+  if (!msg?.key?.id || !msg.message) return
+  sentMessages.set(msg.key.id, msg.message)
+  if (sentMessages.size > SENT_CACHE_MAX) {
+    sentMessages.delete(sentMessages.keys().next().value)
+  }
+}
 
 const authMiddleware = (req, res, next) => {
   const key = req.headers['apikey']
@@ -66,6 +83,8 @@ async function startWhatsApp() {
     auth: state,
     logger: pino({ level: 'silent' }),
     printQRInTerminal: false,
+    msgRetryCounterCache,
+    getMessage: async (key) => sentMessages.get(key.id),
   })
 
   sock.ev.on('creds.update', saveCreds)
@@ -100,7 +119,7 @@ async function startWhatsApp() {
 }
 
 app.get('/', (req, res) => {
-  res.json({ status: 'ok', connection: connectionStatus, version: '1.2.0' })
+  res.json({ status: 'ok', connection: connectionStatus, version: '1.3.0' })
 })
 
 app.get('/qr', (req, res) => {
@@ -136,7 +155,8 @@ app.post('/send', authMiddleware, async (req, res) => {
     if (!jid) {
       return res.status(422).json({ error: `Numero ${number} nao encontrado no WhatsApp` })
     }
-    await sock.sendMessage(jid, { text })
+    const sent = await sock.sendMessage(jid, { text })
+    rememberSent(sent)
     res.json({ success: true, number: jid.replace('@s.whatsapp.net', ''), status: 'sent' })
   } catch (err) {
     console.error('Erro ao enviar:', err)
