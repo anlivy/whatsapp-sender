@@ -1,9 +1,9 @@
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = require('@whiskeysockets/baileys')
-const express = require('express')
-const qrcode = require('qrcode')
-const pino = require('pino')
-const fs = require('fs')
-const NodeCache = require('node-cache')
+import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } from '@whiskeysockets/baileys'
+import express from 'express'
+import qrcode from 'qrcode'
+import pino from 'pino'
+import fs from 'fs'
+import NodeCache from '@cacheable/node-cache'
 
 const app = express()
 app.use(express.json())
@@ -13,6 +13,9 @@ if (!API_KEY) {
   console.error('Variavel API_KEY nao configurada.')
   process.exit(1)
 }
+// Pasta da sessao do WhatsApp — configuravel pra testar localmente sem
+// mexer na sessao de producao (e pra apontar pra um Volume no Railway).
+const SESSIONS_DIR = process.env.SESSIONS_DIR || './sessions'
 let sock = null
 let qrBase64 = null
 let connectionStatus = 'disconnected'
@@ -75,7 +78,7 @@ async function resolveJid(number) {
 }
 
 async function startWhatsApp() {
-  const { state, saveCreds } = await useMultiFileAuthState('./sessions')
+  const { state, saveCreds } = await useMultiFileAuthState(SESSIONS_DIR)
   const { version } = await fetchLatestBaileysVersion()
 
   sock = makeWASocket({
@@ -105,7 +108,7 @@ async function startWhatsApp() {
         setTimeout(startWhatsApp, 5000)
       } else {
         // Sessao deslogada pelo WhatsApp: apaga credenciais antigas e gera QR novo (sem precisar de Redeploy)
-        fs.rmSync('./sessions', { recursive: true, force: true })
+        fs.rmSync(SESSIONS_DIR, { recursive: true, force: true })
         console.log('Sessao removida, gerando novo QR code...')
         setTimeout(startWhatsApp, 3000)
       }
@@ -119,7 +122,7 @@ async function startWhatsApp() {
 }
 
 app.get('/', (req, res) => {
-  res.json({ status: 'ok', connection: connectionStatus, version: '1.3.0' })
+  res.json({ status: 'ok', connection: connectionStatus, version: '2.0.0' })
 })
 
 app.get('/qr', (req, res) => {
