@@ -1,4 +1,4 @@
-import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } from '@whiskeysockets/baileys'
+import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion } from '@whiskeysockets/baileys'
 import express from 'express'
 import qrcode from 'qrcode'
 import pino from 'pino'
@@ -79,7 +79,16 @@ async function resolveJid(number) {
 
 async function startWhatsApp() {
   const { state, saveCreds } = await useMultiFileAuthState(SESSIONS_DIR)
-  const { version } = await fetchLatestBaileysVersion()
+  // Usa a versão ATUAL do WhatsApp Web (lida do próprio web.whatsapp.com).
+  // A versão embutida no Baileys fica velha e o WhatsApp passa a recusar a
+  // conexão com código 405 em loop (sem gerar QR) — aconteceu em 01/12/2026.
+  let version
+  try {
+    ;({ version } = await fetchLatestWaWebVersion({}))
+  } catch {
+    ;({ version } = await fetchLatestBaileysVersion())
+  }
+  console.log('Versao WhatsApp Web:', version.join('.'))
 
   sock = makeWASocket({
     version,
@@ -122,7 +131,7 @@ async function startWhatsApp() {
 }
 
 app.get('/', (req, res) => {
-  res.json({ status: 'ok', connection: connectionStatus, version: '2.0.0' })
+  res.json({ status: 'ok', connection: connectionStatus, version: '2.1.0' })
 })
 
 app.get('/qr', (req, res) => {
