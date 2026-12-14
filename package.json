@@ -1,6 +1,6 @@
 {
   "name": "whatsapp-sender",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Servidor minimo para envio de mensagens WhatsApp via Baileys",
   "main": "server.js",
   "scripts": {

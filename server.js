@@ -19,6 +19,37 @@ const SESSIONS_DIR = process.env.SESSIONS_DIR || './sessions'
 let sock = null
 let qrBase64 = null
 let connectionStatus = 'disconnected'
+let lastCode = null
+let watchdog = null
+let starting = false
+
+// Guarda os ultimos logs em memoria pra diagnosticar pela rota /logs
+// (sem precisar abrir o painel do Railway).
+const LOG_MAX = 200
+const logLines = []
+for (const level of ['log', 'error']) {
+  const orig = console[level].bind(console)
+  console[level] = (...args) => {
+    const line = `${new Date().toISOString()} ${args.map(a => (a instanceof Error ? a.stack || a.message : typeof a === 'string' ? a : JSON.stringify(a))).join(' ')}`
+    logLines.push(line)
+    if (logLines.length > LOG_MAX) logLines.shift()
+    orig(...args)
+  }
+}
+process.on('unhandledRejection', (err) => console.error('unhandledRejection:', err))
+process.on('uncaughtException', (err) => console.error('uncaughtException:', err))
+
+function withTimeout(promise, ms, label) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error(`${label}: timeout ${ms}ms`)), ms)),
+  ])
+}
+
+function scheduleRestart(ms) {
+  clearTimeout(watchdog)
+  watchdog = setTimeout(startWhatsApp, ms)
+}
 
 // Quando o aparelho do destinatario nao consegue descriptografar uma mensagem
 // (aparece "Aguardando mensagem" pra ele), ele pede reenvio. O Baileys so
@@ -77,18 +108,67 @@ async function resolveJid(number) {
   return null
 }
 
+let generation = 0
+let consecutiveFails = 0
+
 async function startWhatsApp() {
+  if (starting) return
+  starting = true
+  const gen = ++generation
+  clearTimeout(watchdog)
+  try {
+    await connectWhatsApp(gen)
+  } catch (err) {
+    console.error('Falha ao iniciar WhatsApp:', err)
+    connectionStatus = 'disconnected'
+    scheduleRestart(10000)
+  } finally {
+    starting = false
+  }
+}
+
+async function connectWhatsApp(gen) {
+  // Encerra socket anterior (se houver) pra nao ficar com dois conectando
+  if (sock) {
+    try { sock.ev.removeAllListeners(); sock.end(undefined) } catch {}
+    sock = null
+  }
+
+  // Muitas falhas seguidas sem nunca chegar no QR = sessao salva corrompida.
+  if (consecutiveFails >= 5) {
+    console.log('Muitas falhas seguidas, apagando sessao salva...')
+    fs.rmSync(SESSIONS_DIR, { recursive: true, force: true })
+    consecutiveFails = 0
+  }
+
   const { state, saveCreds } = await useMultiFileAuthState(SESSIONS_DIR)
   // Usa a versão ATUAL do WhatsApp Web (lida do próprio web.whatsapp.com).
   // A versão embutida no Baileys fica velha e o WhatsApp passa a recusar a
   // conexão com código 405 em loop (sem gerar QR) — aconteceu em 01/12/2026.
+  // Timeout: no Railway essa busca pode travar pra sempre sem erro.
   let version
   try {
-    ;({ version } = await fetchLatestWaWebVersion({}))
-  } catch {
-    ;({ version } = await fetchLatestBaileysVersion())
+    ;({ version } = await withTimeout(fetchLatestWaWebVersion({}), 15000, 'fetchLatestWaWebVersion'))
+  } catch (err) {
+    console.error('Nao consegui ler versao do WA Web:', err.message)
+    try {
+      ;({ version } = await withTimeout(fetchLatestBaileysVersion(), 15000, 'fetchLatestBaileysVersion'))
+    } catch (err2) {
+      console.error('Nao consegui ler versao do Baileys:', err2.message)
+    }
   }
-  console.log('Versao WhatsApp Web:', version.join('.'))
+  console.log('Versao WhatsApp Web:', version ? version.join('.') : '(padrao do Baileys)')
+
+  // Watchdog: se em 60s nao gerar QR nem conectar, recomeça do zero.
+  clearTimeout(watchdog)
+  watchdog = setTimeout(() => {
+    if (gen !== generation) return
+    if (connectionStatus !== 'connected' && connectionStatus !== 'qr_ready') {
+      console.log('Watchdog: 60s sem QR nem conexao, reiniciando socket...')
+      consecutiveFails++
+      startWhatsApp()
+    }
+  }, 60000)
 
   sock = makeWASocket({
     version,
@@ -102,36 +182,63 @@ async function startWhatsApp() {
   sock.ev.on('creds.update', saveCreds)
 
   sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
-    if (qr) {
-      qrBase64 = await qrcode.toDataURL(qr)
-      connectionStatus = 'qr_ready'
-      console.log('QR Code pronto!')
-    }
-    if (connection === 'close') {
-      connectionStatus = 'disconnected'
-      qrBase64 = null
-      const code = lastDisconnect?.error?.output?.statusCode
-      const shouldReconnect = code !== DisconnectReason.loggedOut
-      console.log('Conexao encerrada, codigo:', code, 'reconectando:', shouldReconnect)
-      if (shouldReconnect) {
-        setTimeout(startWhatsApp, 5000)
-      } else {
-        // Sessao deslogada pelo WhatsApp: apaga credenciais antigas e gera QR novo (sem precisar de Redeploy)
-        fs.rmSync(SESSIONS_DIR, { recursive: true, force: true })
-        console.log('Sessao removida, gerando novo QR code...')
-        setTimeout(startWhatsApp, 3000)
+    if (gen !== generation) return
+    try {
+      if (qr) {
+        qrBase64 = await qrcode.toDataURL(qr)
+        connectionStatus = 'qr_ready'
+        consecutiveFails = 0
+        console.log('QR Code pronto!')
       }
-    }
-    if (connection === 'open') {
-      connectionStatus = 'connected'
-      qrBase64 = null
-      console.log('WhatsApp conectado!')
+      if (connection === 'close') {
+        connectionStatus = 'disconnected'
+        qrBase64 = null
+        const code = lastDisconnect?.error?.output?.statusCode
+        lastCode = code ?? lastDisconnect?.error?.message ?? null
+        const shouldReconnect = code !== DisconnectReason.loggedOut
+        console.log('Conexao encerrada, codigo:', code, 'erro:', lastDisconnect?.error?.message, 'reconectando:', shouldReconnect)
+        if (shouldReconnect) {
+          consecutiveFails++
+          scheduleRestart(5000)
+        } else {
+          // Sessao deslogada pelo WhatsApp: apaga credenciais antigas e gera QR novo (sem precisar de Redeploy)
+          fs.rmSync(SESSIONS_DIR, { recursive: true, force: true })
+          console.log('Sessao removida, gerando novo QR code...')
+          scheduleRestart(3000)
+        }
+      }
+      if (connection === 'open') {
+        connectionStatus = 'connected'
+        qrBase64 = null
+        consecutiveFails = 0
+        clearTimeout(watchdog)
+        console.log('WhatsApp conectado!')
+      }
+    } catch (err) {
+      console.error('Erro no connection.update:', err)
     }
   })
 }
 
 app.get('/', (req, res) => {
-  res.json({ status: 'ok', connection: connectionStatus, version: '2.1.0' })
+  res.json({ status: 'ok', connection: connectionStatus, lastCode, version: '2.2.0' })
+})
+
+// Ultimos logs do servidor (pra diagnostico): /logs?key=API_KEY
+app.get('/logs', (req, res) => {
+  if (req.query.key !== API_KEY && req.headers['apikey'] !== API_KEY) return res.status(401).send('Unauthorized')
+  res.type('text/plain').send(logLines.join('\n'))
+})
+
+// Forca gerar QR novo apagando a sessao salva: POST /reset com header apikey
+app.post('/reset', authMiddleware, (req, res) => {
+  console.log('Reset manual solicitado: apagando sessao...')
+  fs.rmSync(SESSIONS_DIR, { recursive: true, force: true })
+  connectionStatus = 'disconnected'
+  qrBase64 = null
+  consecutiveFails = 0
+  scheduleRestart(1000)
+  res.json({ ok: true })
 })
 
 app.get('/qr', (req, res) => {
